@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+.pytest_cache/
+# Node data and benchmark scratch space
+/data/
+/bench-data/
+*.db
+*.db-wal
+*.db-shm
