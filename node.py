@@ -10,6 +10,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from config import listen_address
 from keys import key_from_request
 from store import Store
 
@@ -66,7 +67,6 @@ def create_app(node_id: int, data_dir: Path) -> FastAPI:
 if __name__ == "__main__":
     uvicorn.run(
         create_app(int(os.environ["NODE_ID"]), Path(os.environ.get("DATA_DIR", "/data"))),
-        host=os.environ.get("HOST", "127.0.0.1"),
-        port=int(os.environ.get("PORT", "8000")),
+        **listen_address(),
         access_log=False,
     )

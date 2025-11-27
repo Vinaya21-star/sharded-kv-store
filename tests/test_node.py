@@ -1,5 +1,6 @@
 import httpx
 import pytest
+from helpers import AWKWARD_KEYS
 
 from cluster import Server
 from keys import key_url
@@ -37,12 +38,6 @@ def test_data_survives_being_killed(server, client):
     server.kill()
     server.start()
     assert client.get("/kv/a").json()["value"] == "kept"
-
-
-AWKWARD_KEYS = [
-    "two words", "a/b/c", "/leading", "trailing/", "a//b", "café", "日本語", "100%", "%2F",
-    "a?b=c#d", "a+b", ".", "..", "../up", "a/../b", "tab\there", "null\0byte",
-]
 
 
 @pytest.mark.parametrize("key", AWKWARD_KEYS)

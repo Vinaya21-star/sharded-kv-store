@@ -11,6 +11,8 @@ from pathlib import Path
 
 import httpx
 
+from sharding import NODES
+
 ROOT = Path(__file__).parent
 
 
@@ -47,12 +49,18 @@ class Server:
         self.process: subprocess.Popen | None = None
 
     def start(self) -> None:
+        self.launch()
+        self.wait_for_answer()
+
+    def launch(self) -> None:
         command = [sys.executable, str(ROOT / self.script)]
         if shutil.which("setpriv"):
             # Ask Linux to kill the server if the test run itself is killed.
             command = ["setpriv", "--pdeathsig", "KILL", *command]
         with self.log.open("ab") as log:
             self.process = subprocess.Popen(command, env=self.env, stdout=log, stderr=log)
+
+    def wait_for_answer(self) -> None:
         wait_until(self.answers, what=f"{self.script} on port {self.port} answering")
 
     def answers(self) -> bool:
@@ -77,3 +85,30 @@ class Server:
             self.process.kill()
             self.process.wait(timeout=10)
             self.process = None
+
+
+class ProcessCluster:
+    """The router and three nodes, each a process with its own port and data."""
+
+    def __init__(self, data_dir: Path):
+        self.nodes = []
+        for number in range(NODES):
+            node_dir = data_dir / f"node{number}"
+            node_dir.mkdir(parents=True, exist_ok=True)
+            env = {"NODE_ID": str(number), "DATA_DIR": str(node_dir)}
+            self.nodes.append(Server("node.py", env, data_dir / f"node{number}.log"))
+        urls = ",".join(node.url for node in self.nodes)
+        for node in self.nodes:
+            node.env["NODE_URLS"] = urls
+        self.router = Server("router.py", {"NODE_URLS": urls}, data_dir / "router.log")
+
+    def start(self) -> None:
+        servers = [*self.nodes, self.router]
+        for server in servers:
+            server.launch()
+        for server in servers:
+            server.wait_for_answer()
+
+    def close(self) -> None:
+        for server in [self.router, *self.nodes]:
+            server.kill()
