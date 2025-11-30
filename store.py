@@ -3,6 +3,21 @@
 import sqlite3
 from pathlib import Path
 
+from pydantic import BaseModel, Field
+
+
+class Entry(BaseModel):
+    """The latest known state of one key.
+
+    A delete is an entry too, with deleted=True and no value. If deleting just
+    removed the row, a node that was away would later bring the key back.
+    """
+
+    key: str
+    version: int = Field(ge=1)
+    value: str | None
+    deleted: bool
+
 
 class Store:
     def __init__(self, path: Path):
@@ -15,23 +30,35 @@ class Store:
         self.db.execute("PRAGMA journal_mode = WAL")
         self.db.execute("PRAGMA synchronous = FULL")
         self.db.execute(
-            "CREATE TABLE IF NOT EXISTS entries (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            "CREATE TABLE IF NOT EXISTS entries ("
+            " key TEXT PRIMARY KEY, version INTEGER NOT NULL, value TEXT, deleted INTEGER NOT NULL)"
         )
 
-    def get(self, key: str) -> str | None:
-        row = self.db.execute("SELECT value FROM entries WHERE key = ?", (key,)).fetchone()
-        return row[0] if row else None
+    def get(self, key: str) -> Entry | None:
+        row = self.db.execute(
+            "SELECT key, version, value, deleted FROM entries WHERE key = ?", (key,)
+        ).fetchone()
+        return self._entry(row) if row else None
 
-    def put(self, key: str, value: str) -> None:
-        self.db.execute(
-            "INSERT INTO entries (key, value) VALUES (?, ?)"
-            " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            (key, value),
+    def apply(self, entry: Entry) -> bool:
+        """Save the entry if it is newer than what we have. Returns whether it was.
+
+        Every change goes through here, so receiving an entry twice or an old
+        one late can never move a key backwards.
+        """
+        cursor = self.db.execute(
+            "INSERT INTO entries (key, version, value, deleted) VALUES (?, ?, ?, ?)"
+            " ON CONFLICT (key) DO UPDATE SET"
+            " version = excluded.version, value = excluded.value, deleted = excluded.deleted"
+            " WHERE excluded.version > entries.version",
+            (entry.key, entry.version, entry.value, entry.deleted),
         )
+        return cursor.rowcount > 0
 
-    def delete(self, key: str) -> bool:
-        """Remove the key. Returns False if it wasn't there."""
-        return self.db.execute("DELETE FROM entries WHERE key = ?", (key,)).rowcount > 0
+    @staticmethod
+    def _entry(row: tuple) -> Entry:
+        key, version, value, deleted = row
+        return Entry(key=key, version=version, value=value, deleted=bool(deleted))
 
     def close(self) -> None:
         self.db.close()

@@ -33,6 +33,15 @@ def test_put_get_delete(client):
     assert client.delete("/kv/a").status_code == 404
 
 
+def test_versions_keep_counting_through_a_delete(client):
+    assert client.put("/kv/v", json={"value": "1"}).json()["version"] == 1
+    assert client.put("/kv/v", json={"value": "1"}).json()["version"] == 2
+    assert client.delete("/kv/v").json()["version"] == 3
+    # Starting again from 1 would lose to an old copy that still has version 2.
+    assert client.put("/kv/v", json={"value": "back"}).json()["version"] == 4
+    assert client.get("/kv/v").json() == {"key": "v", "value": "back", "version": 4}
+
+
 def test_data_survives_being_killed(server, client):
     assert client.put("/kv/a", json={"value": "kept"}).status_code == 200
     server.kill()
@@ -44,7 +53,7 @@ def test_data_survives_being_killed(server, client):
 def test_awkward_keys_stay_distinct(client, key):
     client.put(key_url("other"), json={"value": "other"})
     assert client.put(key_url(key), json={"value": f"value of {key}"}).status_code == 200
-    assert client.get(key_url(key)).json() == {"key": key, "value": f"value of {key}"}
+    assert client.get(key_url(key)).json()["value"] == f"value of {key}"
     assert client.delete(key_url(key)).status_code == 200
     assert client.get(key_url(key)).status_code == 404
     assert client.get(key_url("other")).json()["value"] == "other"

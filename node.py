@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from config import listen_address
 from keys import key_from_request
-from store import Store
+from store import Entry, Store
 
 
 class PutBody(BaseModel):
@@ -39,23 +39,26 @@ def create_app(node_id: int, data_dir: Path) -> FastAPI:
     @app.get("/kv/{key:path}")
     async def get(request: Request):
         key = key_from_request(request)
-        value = app.state.store.get(key)
-        if value is None:
+        entry = app.state.store.get(key)
+        if entry is None or entry.deleted:
             raise HTTPException(404, "no such key")
-        return {"key": key, "value": value}
+        return {"key": key, "value": entry.value, "version": entry.version}
+
+    def write(key: str, value: str | None, deleted: bool) -> dict:
+        current = app.state.store.get(key)
+        if deleted and (current is None or current.deleted):
+            raise HTTPException(404, "no such key")
+        version = current.version + 1 if current else 1
+        app.state.store.apply(Entry(key=key, version=version, value=value, deleted=deleted))
+        return {"key": key, "version": version}
 
     @app.put("/kv/{key:path}")
     async def put(request: Request, body: PutBody):
-        key = key_from_request(request)
-        app.state.store.put(key, body.value)
-        return {"key": key}
+        return write(key_from_request(request), body.value, deleted=False)
 
     @app.delete("/kv/{key:path}")
     async def delete(request: Request):
-        key = key_from_request(request)
-        if not app.state.store.delete(key):
-            raise HTTPException(404, "no such key")
-        return {"key": key}
+        return write(key_from_request(request), None, deleted=True)
 
     @app.get("/health")
     async def health():
