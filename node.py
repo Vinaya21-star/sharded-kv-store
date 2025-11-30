@@ -1,32 +1,33 @@
-"""A storage node: keeps entries in SQLite and serves them over HTTP."""
+"""A storage node: the HTTP interface to its two shards."""
 
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-import uvicorn
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from config import listen_address
+from config import node_urls, serve
 from keys import key_from_request
-from store import Entry, Store
+from replication import Node
+from store import Entry
 
 
 class PutBody(BaseModel):
     value: str = Field(max_length=65_536)
 
 
-def create_app(node_id: int, data_dir: Path) -> FastAPI:
-    # Handlers are async and call SQLite directly, so they all run on one
-    # thread and the store needs no locking of its own.
+def create_app(node_id: int, data_dir: Path, urls: list[str]) -> FastAPI:
+    # Every handler is async and calls SQLite directly, so all of them run on
+    # one thread. That blocks the node for the length of a disk write, which is
+    # the price for needing no locks around the store.
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        app.state.store = Store(data_dir / "node.db")
+        app.state.node = Node(node_id, data_dir, urls)
         yield
-        app.state.store.close()
+        await app.state.node.close()
 
     app = FastAPI(lifespan=lifespan)
 
@@ -38,27 +39,23 @@ def create_app(node_id: int, data_dir: Path) -> FastAPI:
 
     @app.get("/kv/{key:path}")
     async def get(request: Request):
-        key = key_from_request(request)
-        entry = app.state.store.get(key)
-        if entry is None or entry.deleted:
-            raise HTTPException(404, "no such key")
-        return {"key": key, "value": entry.value, "version": entry.version}
-
-    def write(key: str, value: str | None, deleted: bool) -> dict:
-        current = app.state.store.get(key)
-        if deleted and (current is None or current.deleted):
-            raise HTTPException(404, "no such key")
-        version = current.version + 1 if current else 1
-        app.state.store.apply(Entry(key=key, version=version, value=value, deleted=deleted))
-        return {"key": key, "version": version}
+        entry = app.state.node.read(key_from_request(request))
+        return {"key": entry.key, "value": entry.value, "version": entry.version}
 
     @app.put("/kv/{key:path}")
     async def put(request: Request, body: PutBody):
-        return write(key_from_request(request), body.value, deleted=False)
+        entry = await app.state.node.write(key_from_request(request), body.value)
+        return {"key": entry.key, "version": entry.version}
 
     @app.delete("/kv/{key:path}")
     async def delete(request: Request):
-        return write(key_from_request(request), None, deleted=True)
+        entry = await app.state.node.write(key_from_request(request), None)
+        return {"key": entry.key, "version": entry.version}
+
+    @app.post("/replicate")
+    async def replicate(entry: Entry):
+        app.state.node.receive(entry)
+        return {"version": entry.version}
 
     @app.get("/health")
     async def health():
@@ -68,8 +65,8 @@ def create_app(node_id: int, data_dir: Path) -> FastAPI:
 
 
 if __name__ == "__main__":
-    uvicorn.run(
-        create_app(int(os.environ["NODE_ID"]), Path(os.environ.get("DATA_DIR", "/data"))),
-        **listen_address(),
-        access_log=False,
+    serve(
+        create_app(
+            int(os.environ["NODE_ID"]), Path(os.environ.get("DATA_DIR", "/data")), node_urls()
+        )
     )

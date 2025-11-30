@@ -3,14 +3,15 @@
 from contextlib import asynccontextmanager
 
 import httpx
-import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Response
 
-from config import listen_address, node_urls
+from config import ROUTER_TIMEOUT, node_urls, serve
 from keys import key_from_request, key_url
 from sharding import primary_of, shard_of
 
-NODE_TIMEOUT = 1.0
+# Answers that mean something to the client. Anything else, such as a 500, is a
+# node that couldn't do its job, and the client gets a 503.
+PASSED_ON = {200, 404, 422, 503}
 
 
 def create_app(urls: list[str]) -> FastAPI:
@@ -20,7 +21,7 @@ def create_app(urls: list[str]) -> FastAPI:
         # the connections the other nodes need.
         # trust_env=False: never send this traffic through an HTTP_PROXY.
         app.state.nodes = [
-            httpx.AsyncClient(base_url=url, timeout=NODE_TIMEOUT, trust_env=False) for url in urls
+            httpx.AsyncClient(base_url=url, timeout=ROUTER_TIMEOUT, trust_env=False) for url in urls
         ]
         yield
         for client in app.state.nodes:
@@ -29,7 +30,7 @@ def create_app(urls: list[str]) -> FastAPI:
     app = FastAPI(lifespan=lifespan)
 
     async def forward(node: int, request: Request, key: str) -> httpx.Response | None:
-        """Pass the request on. None means we got no usable answer."""
+        """Pass the request on. None means the node gave no answer at all."""
         try:
             reply = await app.state.nodes[node].request(
                 request.method,
@@ -39,8 +40,7 @@ def create_app(urls: list[str]) -> FastAPI:
             )
         except httpx.HTTPError:
             return None
-        # A 5xx says the node couldn't do its job. That is never "not found".
-        return reply if reply.status_code < 500 else None
+        return reply
 
     @app.api_route("/kv/{key:path}", methods=["GET", "PUT", "DELETE"])
     async def handle(request: Request):
@@ -49,6 +49,8 @@ def create_app(urls: list[str]) -> FastAPI:
         reply = await forward(primary_of(shard), request, key)
         if reply is None:
             raise HTTPException(503, f"shard {shard} is unavailable")
+        if reply.status_code not in PASSED_ON:
+            raise HTTPException(503, f"shard {shard}: the node failed ({reply.status_code})")
         return Response(reply.content, reply.status_code, media_type="application/json")
 
     @app.get("/health")
@@ -59,4 +61,4 @@ def create_app(urls: list[str]) -> FastAPI:
 
 
 if __name__ == "__main__":
-    uvicorn.run(create_app(node_urls()), **listen_address(), access_log=False)
+    serve(create_app(node_urls()))
