@@ -61,4 +61,5 @@ def test_data_survives_being_killed(cluster):
     assert httpx.put(node.url + path, json={"value": "kept"}).status_code == 200
     node.kill()
     node.start()
+    cluster.wait_ready()
     assert httpx.get(node.url + path).json()["value"] == "kept"

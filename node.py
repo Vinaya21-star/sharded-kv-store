@@ -63,7 +63,8 @@ def create_app(node_id: int, data_dir: Path, urls: list[str]) -> FastAPI:
 
     @app.get("/health")
     async def health():
-        return {"node": node_id}
+        state = app.state.node.health()
+        return JSONResponse(state, status_code=200 if state["ready"] else 503)
 
     return app
 

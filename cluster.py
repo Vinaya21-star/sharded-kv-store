@@ -5,9 +5,11 @@ import random
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
@@ -54,6 +56,8 @@ class Server:
         self.wait_for_answer()
 
     def launch(self) -> None:
+        """Start without waiting, so that several can start at the same time."""
+        assert self.process is None, "already running"
         command = [sys.executable, str(ROOT / self.script)]
         if shutil.which("setpriv"):
             # Ask Linux to kill the server if the test run itself is killed.
@@ -95,27 +99,68 @@ class Server:
         self.process.send_signal(signal.SIGCONT)
 
 
+class NodeServer(Server):
+    """A node, with ways to reach into its database behind its back."""
+
+    def __init__(self, number: int, data_dir: Path):
+        node_dir = data_dir / f"node{number}"
+        node_dir.mkdir(parents=True, exist_ok=True)
+        self.database = node_dir / "node.db"
+        env = {"NODE_ID": str(number), "DATA_DIR": str(node_dir)}
+        super().__init__("node.py", env, data_dir / f"node{number}.log")
+
+    def edit_database(self, sql: str, *values) -> None:
+        """Change the data by hand. Only while the node is stopped."""
+        db = sqlite3.connect(self.database, autocommit=True)
+        db.execute(sql, values)
+        db.close()
+
+    @contextmanager
+    def database_locked(self):
+        """The node can still read its data, but saving anything has to wait."""
+        db = sqlite3.connect(self.database, autocommit=True)
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        finally:
+            db.close()
+
+
 class ProcessCluster:
     """The router and three nodes, each a process with its own port and data."""
 
     def __init__(self, data_dir: Path):
-        self.nodes = []
-        for number in range(NODES):
-            node_dir = data_dir / f"node{number}"
-            node_dir.mkdir(parents=True, exist_ok=True)
-            env = {"NODE_ID": str(number), "DATA_DIR": str(node_dir)}
-            self.nodes.append(Server("node.py", env, data_dir / f"node{number}.log"))
+        self.nodes = [NodeServer(number, data_dir) for number in range(NODES)]
         urls = ",".join(node.url for node in self.nodes)
         for node in self.nodes:
             node.env["NODE_URLS"] = urls
         self.router = Server("router.py", {"NODE_URLS": urls}, data_dir / "router.log")
 
     def start(self) -> None:
+        """Start everything at once and wait until all shards take writes."""
         servers = [*self.nodes, self.router]
         for server in servers:
             server.launch()
         for server in servers:
             server.wait_for_answer()
+
+        self.wait_ready()
+
+    def wait_ready(self) -> None:
+        wait_until(self.ready, what="every shard synced and writable")
+
+    def ready(self) -> bool:
+        for node in self.nodes:
+            try:
+                health = httpx.get(node.url + "/health", timeout=1.0).json()
+            except httpx.HTTPError:
+                return False
+            shards = health["shards"].values()
+            if not health["ready"]:
+                return False
+            if not all(shard["writable"] for shard in shards if shard["role"] == "primary"):
+                return False
+        return True
 
     def close(self) -> None:
         for server in [self.router, *self.nodes]:

@@ -50,7 +50,7 @@ def test_a_hung_replica_is_a_failure_within_the_timeout(cluster, client):
     assert reply.status_code == 503
     assert "did not confirm" in reply.json()["detail"]
     assert time.monotonic() - started < 1.5
-    # The shard is now marked, so the next write is refused without waiting.
+    # The shard now needs sync, so the next write is refused without waiting.
     started = time.monotonic()
     assert client.put(f"/kv/{key_in(0)}", json={"value": "x"}).status_code == 503
     assert time.monotonic() - started < 0.5
