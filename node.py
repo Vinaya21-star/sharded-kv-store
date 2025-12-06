@@ -57,6 +57,10 @@ def create_app(node_id: int, data_dir: Path, urls: list[str]) -> FastAPI:
         app.state.node.receive(entry)
         return {"version": entry.version}
 
+    @app.get("/shard/{number}/dump")
+    async def dump(number: int, after: str = "") -> list[Entry]:
+        return app.state.node.dump(number, after)
+
     @app.get("/health")
     async def health():
         return {"node": node_id}

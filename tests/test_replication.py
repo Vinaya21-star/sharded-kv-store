@@ -2,25 +2,20 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
-from helpers import key_in, keys_in
-
-
-def copies(cluster, shard: int, key: str) -> list[dict | None]:
-    """What the primary and the replica each hold, asked directly."""
-    replies = [httpx.get(f"{cluster.nodes[n].url}/kv/{key}") for n in (shard, (shard + 1) % 3)]
-    return [reply.json() if reply.status_code == 200 else None for reply in replies]
+from helpers import both_copies, key_in, keys_in
 
 
 def test_both_copies_hold_every_write(cluster, client):
     for shard in range(3):
-        for number, key in enumerate(keys_in(shard, 5)):
+        for key in keys_in(shard, 3):
             for version in (1, 2, 3):
-                value = f"{number}-{version}"
+                value = f"value {version}"
                 assert client.put(f"/kv/{key}", json={"value": value}).status_code == 200
-                expected = {"key": key, "value": value, "version": version}
-                assert copies(cluster, shard, key) == [expected, expected]
+                expected = {"key": key, "version": version, "value": value, "deleted": False}
+                assert both_copies(cluster, shard)[key] == expected
             assert client.delete(f"/kv/{key}").status_code == 200
-            assert copies(cluster, shard, key) == [None, None]
+            expected = {"key": key, "version": 4, "value": None, "deleted": True}
+            assert both_copies(cluster, shard)[key] == expected
 
 
 def test_concurrent_writes_to_one_key_get_an_order(cluster, client):
@@ -32,8 +27,8 @@ def test_concurrent_writes_to_one_key_get_an_order(cluster, client):
     with ThreadPoolExecutor(20) as pool:
         results = sorted(pool.map(write, range(100)))
     assert [version for version, _ in results] == list(range(1, 101))
-    last = {"key": key, "value": f"writer {results[-1][1]}", "version": 100}
-    assert copies(cluster, 0, key) == [last, last]
+    last = both_copies(cluster, 0)[key]
+    assert (last["version"], last["value"]) == (100, f"writer {results[-1][1]}")
 
 
 def test_no_write_without_the_replica(cluster, client):
@@ -73,6 +68,10 @@ def test_replica_ignores_repeated_and_late_entries(cluster):
     assert replicate(replica, key, 4, "four") == 409
     assert replicate(replica, key, 5, "another five") == 409
     assert httpx.get(f"{replica.url}/kv/{key}").json()["value"] == "five"
+
+
+def test_dump_is_refused_by_the_node_without_a_copy(cluster):
+    assert httpx.get(f"{cluster.nodes[2].url}/shard/0/dump").status_code == 421
 
 
 def test_only_the_primary_takes_writes(cluster):

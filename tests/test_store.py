@@ -1,6 +1,7 @@
 import pytest
+from helpers import keys_in
 
-from store import Entry, Store
+from store import PAGE_SIZE, Entry, Store
 
 
 @pytest.fixture
@@ -41,3 +42,15 @@ def test_entries_survive_reopening(tmp_path):
     second = Store(tmp_path / "test.db")
     assert second.get("k") == entry(3, "kept")
     second.close()
+
+
+def test_pages_cover_one_shard_exactly_once(store):
+    wanted = sorted(keys_in(1, PAGE_SIZE * 2 + 1))
+    for number, key in enumerate(wanted + keys_in(0, 5)):
+        store.apply(entry(1, None if number == 3 else "x", key))
+    seen, after = [], ""
+    while page := store.page(1, after):
+        seen += page
+        after = page[-1].key
+    assert [e.key for e in seen] == wanted
+    assert [e.key for e in seen if e.deleted] == [wanted[3]]

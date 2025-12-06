@@ -105,3 +105,9 @@ class Node:
         # an old entry, saying yes would hide that the copies differ.
         if self.store.get(entry.key) != entry:
             raise HTTPException(409, "this copy has a different or newer entry")
+
+    def dump(self, number: int, after: str) -> list[Entry]:
+        """One page of this node's copy of a shard, exactly as it is stored."""
+        if number not in self.shards:
+            raise HTTPException(421, f"node {self.id} has no copy of shard {number}")
+        return self.store.page(number, after)

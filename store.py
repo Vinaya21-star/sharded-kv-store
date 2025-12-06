@@ -5,6 +5,12 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
+from sharding import shard_of
+
+# With values of up to 64 KiB, a page this size is still sent well within the
+# timeout for one network call, however large the shard is.
+PAGE_SIZE = 100
+
 
 class Entry(BaseModel):
     """The latest known state of one key.
@@ -31,12 +37,15 @@ class Store:
         self.db.execute("PRAGMA synchronous = FULL")
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS entries ("
-            " key TEXT PRIMARY KEY, version INTEGER NOT NULL, value TEXT, deleted INTEGER NOT NULL)"
+            " shard INTEGER NOT NULL, key TEXT NOT NULL, version INTEGER NOT NULL,"
+            " value TEXT, deleted INTEGER NOT NULL,"
+            " PRIMARY KEY (shard, key))"
         )
 
     def get(self, key: str) -> Entry | None:
         row = self.db.execute(
-            "SELECT key, version, value, deleted FROM entries WHERE key = ?", (key,)
+            "SELECT key, version, value, deleted FROM entries WHERE shard = ? AND key = ?",
+            (shard_of(key), key),
         ).fetchone()
         return self._entry(row) if row else None
 
@@ -47,13 +56,26 @@ class Store:
         one late can never move a key backwards.
         """
         cursor = self.db.execute(
-            "INSERT INTO entries (key, version, value, deleted) VALUES (?, ?, ?, ?)"
-            " ON CONFLICT (key) DO UPDATE SET"
+            "INSERT INTO entries (shard, key, version, value, deleted) VALUES (?, ?, ?, ?, ?)"
+            " ON CONFLICT (shard, key) DO UPDATE SET"
             " version = excluded.version, value = excluded.value, deleted = excluded.deleted"
             " WHERE excluded.version > entries.version",
-            (entry.key, entry.version, entry.value, entry.deleted),
+            (shard_of(entry.key), entry.key, entry.version, entry.value, entry.deleted),
         )
         return cursor.rowcount > 0
+
+    def page(self, shard: int, after: str) -> list[Entry]:
+        """The next entries of a shard in key order, deleted ones included.
+
+        Start with after="", then pass the last key of the page before. An
+        empty page means the end.
+        """
+        rows = self.db.execute(
+            "SELECT key, version, value, deleted FROM entries"
+            " WHERE shard = ? AND key > ? ORDER BY key LIMIT ?",
+            (shard, after, PAGE_SIZE),
+        )
+        return [self._entry(row) for row in rows]
 
     @staticmethod
     def _entry(row: tuple) -> Entry:
