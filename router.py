@@ -1,4 +1,4 @@
-"""The router: sends each client request to the node that holds the key."""
+"""The router: sends writes to a key's primary, and reads to either copy."""
 
 from contextlib import asynccontextmanager
 
@@ -7,11 +7,11 @@ from fastapi import FastAPI, HTTPException, Request, Response
 
 from config import ROUTER_TIMEOUT, node_urls, serve
 from keys import key_from_request, key_url
-from sharding import primary_of, shard_of
+from sharding import primary_of, replica_of, shard_of
 
-# Answers that mean something to the client. Anything else, such as a 500, is a
-# node that couldn't do its job, and the client gets a 503.
-PASSED_ON = {200, 404, 422, 503}
+
+def passed_on(reply: httpx.Response) -> Response:
+    return Response(reply.content, reply.status_code, media_type="application/json")
 
 
 def create_app(urls: list[str]) -> FastAPI:
@@ -42,16 +42,31 @@ def create_app(urls: list[str]) -> FastAPI:
             return None
         return reply
 
-    @app.api_route("/kv/{key:path}", methods=["GET", "PUT", "DELETE"])
-    async def handle(request: Request):
+    @app.get("/kv/{key:path}")
+    async def read(request: Request):
+        key = key_from_request(request)
+        shard = shard_of(key)
+        for node in (primary_of(shard), replica_of(shard)):
+            reply = await forward(node, request, key)
+            # Only a node that has the shard and is ready says 200 or 404.
+            # Anything else means "can't check", so ask the other copy. Every
+            # confirmed write is on both.
+            if reply is not None and reply.status_code in (200, 404):
+                return passed_on(reply)
+        raise HTTPException(503, f"shard {shard}: no copy can be read right now")
+
+    @app.api_route("/kv/{key:path}", methods=["PUT", "DELETE"])
+    async def write(request: Request):
         key = key_from_request(request)
         shard = shard_of(key)
         reply = await forward(primary_of(shard), request, key)
         if reply is None:
-            raise HTTPException(503, f"shard {shard} is unavailable")
-        if reply.status_code not in PASSED_ON:
-            raise HTTPException(503, f"shard {shard}: the node failed ({reply.status_code})")
-        return Response(reply.content, reply.status_code, media_type="application/json")
+            raise HTTPException(503, f"shard {shard}: the primary did not answer")
+        # 422 is a bad value and 503 carries the node's reason. Anything else,
+        # such as a 500, is a node that couldn't do its job.
+        if reply.status_code not in (200, 404, 422, 503):
+            raise HTTPException(503, f"shard {shard}: the primary failed ({reply.status_code})")
+        return passed_on(reply)
 
     @app.get("/health")
     async def health():
