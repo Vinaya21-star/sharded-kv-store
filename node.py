@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from config import node_urls, serve
 from keys import key_from_request
-from replication import Node
+from replication import Node, Replicate
 from store import Entry
 
 
@@ -53,9 +53,13 @@ def create_app(node_id: int, data_dir: Path, urls: list[str]) -> FastAPI:
         return {"key": entry.key, "version": entry.version}
 
     @app.post("/replicate")
-    async def replicate(entry: Entry):
-        app.state.node.receive(entry)
-        return {"version": entry.version}
+    async def replicate(message: Replicate):
+        app.state.node.receive(message)
+        return {"version": message.entry.version}
+
+    @app.post("/shard/{number}/epoch")
+    async def start_epoch(number: int):
+        return {"epoch": app.state.node.start_epoch(number)}
 
     @app.get("/shard/{number}/dump")
     async def dump(number: int, after: str = "") -> list[Entry]:

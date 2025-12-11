@@ -7,6 +7,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import HTTPException
+from pydantic import BaseModel
 
 from config import NODE_TIMEOUT
 from sharding import NODES, primary_of, replica_of, shard_of
@@ -16,6 +17,20 @@ SYNC_RETRY_SECONDS = 0.25
 
 # uvicorn's logger, so these lines appear in the node's normal output.
 log = logging.getLogger("uvicorn.error")
+
+
+class Replicate(BaseModel):
+    """What a primary sends to its replica: an entry, and proof it is current.
+
+    The epoch is a number the replica hands out at the start of every sync. A
+    message can be delayed on the way: the primary gives up on it, syncs, and
+    moves on, and only then does it arrive. Its epoch is out of date by then,
+    so the replica refuses it instead of saving a write the primary has
+    already settled without.
+    """
+
+    epoch: int
+    entry: Entry
 
 
 class Shard:
@@ -37,6 +52,8 @@ class Shard:
         # that fails clears this but not synced: the primary still has every
         # confirmed write, so reads go on.
         self.writable = False
+        # epoch: only used on the primary. The replica's number for the last sync.
+        self.epoch = 0
 
 
 class Node:
@@ -135,19 +152,32 @@ class Node:
 
     async def send_to_replica(self, shard: Shard, entry: Entry) -> None:
         replica = self.peers[replica_of(shard.number)]
-        reply = await replica.post("/replicate", json=entry.model_dump())
+        message = Replicate(epoch=shard.epoch, entry=entry)
+        reply = await replica.post("/replicate", json=message.model_dump())
         reply.raise_for_status()
 
-    def receive(self, entry: Entry) -> None:
+    def receive(self, message: Replicate) -> None:
         """The replica's side of a write."""
-        shard = self.shard_for(entry.key)
-        if replica_of(shard.number) != self.id:
-            raise HTTPException(421, f"node {self.id} is not the replica of shard {shard.number}")
+        entry = message.entry
+        number = shard_of(entry.key)
+        self.check_replica(number)
+        if message.epoch != self.store.epoch(number):
+            raise HTTPException(409, f"shard {number} has been synced since this was sent")
         self.store.apply(entry)  # Ignores a repeated entry, or an old one arriving late.
         # Confirm only if we now hold exactly this entry. A repeat is fine. With
         # an old entry, saying yes would hide that the copies differ.
         if self.store.get(entry.key) != entry:
             raise HTTPException(409, "this copy has a different or newer entry")
+
+    def start_epoch(self, number: int) -> int:
+        """The primary is starting a sync: stop accepting anything it sent before."""
+        self.check_replica(number)
+        # Saved on disk, so the primary's number stays good if this node restarts.
+        return self.store.next_epoch(number)
+
+    def check_replica(self, number: int) -> None:
+        if number not in range(NODES) or replica_of(number) != self.id:
+            raise HTTPException(421, f"node {self.id} is not the replica of shard {number}")
 
     def dump(self, number: int, after: str) -> list[Entry]:
         """One page of this node's copy of a shard, exactly as it is stored.
@@ -191,6 +221,11 @@ class Node:
 
     async def sync_with_replica(self, shard: Shard) -> None:
         """Bring both copies to the higher version of every key."""
+        # First the new epoch, then the dump. A write we gave up on has either
+        # been saved already, and is in the dump, or can't be saved any more.
+        replica = self.peers[replica_of(shard.number)]
+        reply = await replica.post(f"/shard/{shard.number}/epoch")
+        shard.epoch = reply.raise_for_status().json()["epoch"]
         replica_versions = {}
         async for entry in self.entries_on(replica_of(shard.number), shard):
             self.store.apply(entry)

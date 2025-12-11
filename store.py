@@ -41,6 +41,9 @@ class Store:
             " value TEXT, deleted INTEGER NOT NULL,"
             " PRIMARY KEY (shard, key))"
         )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS epochs (shard INTEGER PRIMARY KEY, epoch INTEGER NOT NULL)"
+        )
 
     def get(self, key: str) -> Entry | None:
         row = self.db.execute(
@@ -76,6 +79,18 @@ class Store:
             (shard, after, PAGE_SIZE),
         )
         return [self._entry(row) for row in rows]
+
+    def epoch(self, shard: int) -> int:
+        row = self.db.execute("SELECT epoch FROM epochs WHERE shard = ?", (shard,)).fetchone()
+        return row[0] if row else 0
+
+    def next_epoch(self, shard: int) -> int:
+        self.db.execute(
+            "INSERT INTO epochs (shard, epoch) VALUES (?, 1)"
+            " ON CONFLICT (shard) DO UPDATE SET epoch = epoch + 1",
+            (shard,),
+        )
+        return self.epoch(shard)
 
     @staticmethod
     def _entry(row: tuple) -> Entry:

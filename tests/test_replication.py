@@ -56,17 +56,18 @@ def test_a_hung_replica_is_a_failure_within_the_timeout(cluster, client):
     assert time.monotonic() - started < 0.5
 
 
-def replicate(node, key, version, value):
+def replicate(node, epoch, key, version, value):
     entry = {"key": key, "version": version, "value": value, "deleted": value is None}
-    return httpx.post(node.url + "/replicate", json=entry).status_code
+    return httpx.post(node.url + "/replicate", json={"epoch": epoch, "entry": entry}).status_code
 
 
 def test_replica_ignores_repeated_and_late_entries(cluster):
     key, replica = key_in(0), cluster.nodes[1]
-    assert replicate(replica, key, 5, "five") == 200
-    assert replicate(replica, key, 5, "five") == 200
-    assert replicate(replica, key, 4, "four") == 409
-    assert replicate(replica, key, 5, "another five") == 409
+    epoch = httpx.post(f"{replica.url}/shard/0/epoch").json()["epoch"]
+    assert replicate(replica, epoch, key, 5, "five") == 200
+    assert replicate(replica, epoch, key, 5, "five") == 200
+    assert replicate(replica, epoch, key, 4, "four") == 409
+    assert replicate(replica, epoch, key, 5, "another five") == 409
     assert httpx.get(f"{replica.url}/kv/{key}").json()["value"] == "five"
 
 
@@ -79,4 +80,31 @@ def test_only_the_primary_takes_writes(cluster):
     for node in (cluster.nodes[1], cluster.nodes[2]):
         assert httpx.put(f"{node.url}/kv/{key}", json={"value": "x"}).status_code == 421
     for node in (cluster.nodes[0], cluster.nodes[2]):
-        assert replicate(node, key, 1, "x") == 421
+        assert replicate(node, 1, key, 1, "x") == 421
+        assert httpx.post(f"{node.url}/shard/0/epoch").status_code == 421
+
+
+def test_a_message_from_before_a_sync_is_refused(cluster, client):
+    """The primary gave up on a write and synced. Then the write arrives after all."""
+    key, (primary, replica, _) = key_in(0), cluster.nodes
+    assert client.put(f"/kv/{key}", json={"value": "one"}).status_code == 200
+    # A cluster that started once has synced once, so the current epoch is 1.
+    old_epoch = 1
+    primary.kill()
+    primary.start()
+    cluster.wait_ready()
+    assert replicate(replica, old_epoch, key, 2, "late") == 409
+    assert both_copies(cluster, 0)[key]["value"] == "one"
+    # So version 2 is still free, and means the same thing on both nodes.
+    assert client.put(f"/kv/{key}", json={"value": "two"}).json()["version"] == 2
+    assert both_copies(cluster, 0)[key]["value"] == "two"
+
+
+def test_a_restarted_replica_still_accepts_its_primary(cluster, client):
+    replica = cluster.nodes[1]
+    replica.kill()
+    replica.start()
+    cluster.wait_ready()
+    # The primary never noticed, and its first write must not be refused.
+    assert client.put(f"/kv/{key_in(0)}", json={"value": "x"}).status_code == 200
+    both_copies(cluster, 0)
