@@ -1,5 +1,6 @@
 """The router: sends writes to a key's primary, and reads to either copy."""
 
+import time
 from contextlib import asynccontextmanager
 
 import httpx
@@ -36,7 +37,11 @@ def create_app(urls: list[str]) -> FastAPI:
                 request.method,
                 key_url(key),
                 content=await request.body(),
-                headers={"content-type": "application/json"},
+                headers={
+                    "content-type": "application/json",
+                    # After this we have told the client that the write failed.
+                    "x-deadline": str(time.time() + ROUTER_TIMEOUT),
+                },
             )
         except httpx.HTTPError:
             return None

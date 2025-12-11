@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -114,7 +115,7 @@ class Node:
             raise HTTPException(404, "no such key")
         return entry
 
-    async def write(self, key: str, value: str | None) -> Entry:
+    async def write(self, key: str, value: str | None, deadline: float | None) -> Entry:
         """Save a new value, or a delete if value is None, on both copies."""
         shard = self.shard_for(key)
         if not self.is_primary(shard):
@@ -125,6 +126,12 @@ class Node:
         self.check_writable(shard)
         async with shard.lock:
             self.check_writable(shard)
+            # The client has been told this write failed, and may have written
+            # something newer since. Applying it now would replace that. A write
+            # that passes this check in time holds the lock, so newer ones queue
+            # behind it. This compares two machines' clocks: they must agree.
+            if deadline is not None and time.time() > deadline:
+                raise HTTPException(503, "the request arrived too late")
             current = self.store.get(key)
             if value is None and (current is None or current.deleted):
                 raise HTTPException(404, "no such key")

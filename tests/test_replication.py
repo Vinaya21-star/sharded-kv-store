@@ -108,3 +108,18 @@ def test_a_restarted_replica_still_accepts_its_primary(cluster, client):
     # The primary never noticed, and its first write must not be refused.
     assert client.put(f"/kv/{key_in(0)}", json={"value": "x"}).status_code == 200
     both_copies(cluster, 0)
+
+
+def test_a_write_the_router_gave_up_on_is_not_applied_later(cluster, client):
+    """The client was told 503. By the time the primary wakes up, the client may
+    have written something newer, which the old request must not replace."""
+    key, primary = key_in(0), cluster.nodes[0]
+    assert client.put(f"/kv/{key}", json={"value": "old"}).status_code == 200
+    primary.pause()
+    assert client.put(f"/kv/{key}", json={"value": "given up on"}).status_code == 503
+    assert client.delete(f"/kv/{key}").status_code == 503
+    primary.resume()
+    cluster.wait_ready()
+    time.sleep(0.5)  # Time for the old requests to do their damage.
+    entry = both_copies(cluster, 0)[key]
+    assert (entry["version"], entry["value"]) == (1, "old")

@@ -3,8 +3,9 @@
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Annotated
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -17,6 +18,10 @@ from store import Entry
 
 class PutBody(BaseModel):
     value: str = Field(max_length=65_536)
+
+
+# When the router stops waiting, in seconds since 1970.
+Deadline = Annotated[float | None, Header(alias="x-deadline")]
 
 
 def create_app(node_id: int, data_dir: Path, urls: list[str]) -> FastAPI:
@@ -43,13 +48,13 @@ def create_app(node_id: int, data_dir: Path, urls: list[str]) -> FastAPI:
         return {"key": entry.key, "value": entry.value, "version": entry.version}
 
     @app.put("/kv/{key:path}")
-    async def put(request: Request, body: PutBody):
-        entry = await app.state.node.write(key_from_request(request), body.value)
+    async def put(request: Request, body: PutBody, deadline: Deadline = None):
+        entry = await app.state.node.write(key_from_request(request), body.value, deadline)
         return {"key": entry.key, "version": entry.version}
 
     @app.delete("/kv/{key:path}")
-    async def delete(request: Request):
-        entry = await app.state.node.write(key_from_request(request), None)
+    async def delete(request: Request, deadline: Deadline = None):
+        entry = await app.state.node.write(key_from_request(request), None, deadline)
         return {"key": entry.key, "version": entry.version}
 
     @app.post("/replicate")
