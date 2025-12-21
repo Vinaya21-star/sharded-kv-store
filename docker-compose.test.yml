@@ -1,0 +1,6 @@
+# Added to docker-compose.yml by compose_cluster.py: the failure tests also talk
+# to each node directly, to compare the two copies.
+services:
+  node0: {ports: ["127.0.0.1:${NODE0_PORT}:8000"]}
+  node1: {ports: ["127.0.0.1:${NODE1_PORT}:8000"]}
+  node2: {ports: ["127.0.0.1:${NODE2_PORT}:8000"]}

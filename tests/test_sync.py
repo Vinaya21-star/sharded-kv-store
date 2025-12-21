@@ -168,7 +168,7 @@ def test_all_nodes_syncing_at_once_do_not_block_each_other(cluster, client):
             node.kill()
         for number, node in enumerate(cluster.nodes):
             node.edit_database(
-                "UPDATE entries SET version = version + 1, value = 'new' WHERE shard = ?", number
+                "UPDATE entries SET version = version + 1, value = 'new' WHERE shard = ?", str(number)
             )
         for node in cluster.nodes:
             node.launch()

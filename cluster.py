@@ -1,11 +1,13 @@
-"""Runs the servers as separate local processes, for tests and benchmarks."""
+"""Runs a cluster for the tests and benchmarks, as separate local processes.
+
+compose_cluster.py offers the same methods on top of Docker Compose.
+"""
 
 import os
 import random
 import shutil
 import signal
 import socket
-import sqlite3
 import subprocess
 import sys
 import time
@@ -17,6 +19,23 @@ import httpx
 from sharding import NODES
 
 ROOT = Path(__file__).parent
+
+# These run in a Python next to the database: a local one here, or one inside
+# the node's container. Arguments: the database file, then the SQL and its values.
+EDIT_SCRIPT = """
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1], autocommit=True)
+db.execute(sys.argv[2], sys.argv[3:])
+db.close()
+"""
+# Holds SQLite's write lock until its input is closed.
+LOCK_SCRIPT = """
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1], autocommit=True)
+db.execute("BEGIN IMMEDIATE")
+print("locked", flush=True)
+sys.stdin.read()
+"""
 
 
 def free_port() -> int:
@@ -38,6 +57,35 @@ def wait_until(condition, timeout: float = 15.0, what: str = "condition") -> Non
         if time.monotonic() > deadline:
             raise TimeoutError(f"{what} not met within {timeout} s")
         time.sleep(0.02)
+
+
+class DatabaseAccess:
+    """Ways to reach into a node's database behind its back."""
+
+    def edit_command(self) -> list[str]:
+        """Runs Python where the database is, while the node is stopped."""
+        raise NotImplementedError
+
+    def lock_command(self) -> list[str]:
+        """Runs Python where the database is, while the node is running."""
+        raise NotImplementedError
+
+    database: str  # The file's path, as those commands see it.
+
+    def edit_database(self, sql: str, *values: str) -> None:
+        """Change the data by hand. Only while the node is stopped."""
+        command = [*self.edit_command(), "-c", EDIT_SCRIPT, self.database, sql, *values]
+        subprocess.run(command, check=True, stdin=subprocess.DEVNULL)
+
+    @contextmanager
+    def database_locked(self):
+        """The node can still read its data, but saving anything has to wait."""
+        command = [*self.lock_command(), "-c", LOCK_SCRIPT, self.database]
+        pipe = subprocess.PIPE
+        with subprocess.Popen(command, stdin=pipe, stdout=pipe, text=True) as holder:
+            assert holder.stdout.readline() == "locked\n"
+            yield
+            # Leaving the block closes the input, which ends the script.
 
 
 class Server:
@@ -99,34 +147,44 @@ class Server:
         self.process.send_signal(signal.SIGCONT)
 
 
-class NodeServer(Server):
-    """A node, with ways to reach into its database behind its back."""
-
+class NodeServer(Server, DatabaseAccess):
     def __init__(self, number: int, data_dir: Path):
         node_dir = data_dir / f"node{number}"
         node_dir.mkdir(parents=True, exist_ok=True)
-        self.database = node_dir / "node.db"
+        self.database = str(node_dir / "node.db")
         env = {"NODE_ID": str(number), "DATA_DIR": str(node_dir)}
         super().__init__("node.py", env, data_dir / f"node{number}.log")
 
-    def edit_database(self, sql: str, *values) -> None:
-        """Change the data by hand. Only while the node is stopped."""
-        db = sqlite3.connect(self.database, autocommit=True)
-        db.execute(sql, values)
-        db.close()
+    def edit_command(self) -> list[str]:
+        return [sys.executable]
 
-    @contextmanager
-    def database_locked(self):
-        """The node can still read its data, but saving anything has to wait."""
-        db = sqlite3.connect(self.database, autocommit=True)
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            yield
-        finally:
-            db.close()
+    lock_command = edit_command
 
 
-class ProcessCluster:
+class Cluster:
+    """What the tests need to know about a cluster, however it is run."""
+
+    nodes: list
+    router: object  # Has a url.
+
+    def wait_ready(self) -> None:
+        wait_until(self.ready, timeout=30, what="every shard synced and writable")
+
+    def ready(self) -> bool:
+        for node in self.nodes:
+            try:
+                health = httpx.get(node.url + "/health", timeout=1.0).json()
+            except httpx.HTTPError:
+                return False
+            shards = health["shards"].values()
+            if not health["ready"]:
+                return False
+            if not all(shard["writable"] for shard in shards if shard["role"] == "primary"):
+                return False
+        return True
+
+
+class ProcessCluster(Cluster):
     """The router and three nodes, each a process with its own port and data."""
 
     def __init__(self, data_dir: Path):
@@ -143,24 +201,7 @@ class ProcessCluster:
             server.launch()
         for server in servers:
             server.wait_for_answer()
-
         self.wait_ready()
-
-    def wait_ready(self) -> None:
-        wait_until(self.ready, what="every shard synced and writable")
-
-    def ready(self) -> bool:
-        for node in self.nodes:
-            try:
-                health = httpx.get(node.url + "/health", timeout=1.0).json()
-            except httpx.HTTPError:
-                return False
-            shards = health["shards"].values()
-            if not health["ready"]:
-                return False
-            if not all(shard["writable"] for shard in shards if shard["role"] == "primary"):
-                return False
-        return True
 
     def close(self) -> None:
         for server in [self.router, *self.nodes]:
