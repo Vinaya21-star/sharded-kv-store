@@ -113,6 +113,20 @@ def test_primary_dies_after_the_replica_saved_but_before_it_did(cluster, client)
     assert both_copies(cluster, 0)[key]["value"] == "newer"
 
 
+def test_replica_dies_while_saving_a_write(cluster, client):
+    key, replica = key_in(0), cluster.nodes[1]
+    assert put(client, key, "old") == 200
+    with replica.database_locked():
+        assert put(client, key, "lost") == 503
+        replica.kill()
+    assert get(client, key) == "old"
+    replica.start()
+    cluster.wait_ready()
+    assert both_copies(cluster, 0)[key]["value"] == "old"
+    assert client.put(key_url(key), json={"value": "next"}).json()["version"] == 2
+    assert both_copies(cluster, 0)[key]["value"] == "next"
+
+
 def test_an_unconfirmed_write_is_settled_before_the_next_one(cluster, client):
     key, replica = key_in(0), cluster.nodes[1]
     assert put(client, key, "old") == 200
