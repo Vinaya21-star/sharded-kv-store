@@ -148,12 +148,12 @@ class Server:
 
 
 class NodeServer(Server, DatabaseAccess):
-    def __init__(self, number: int, data_dir: Path):
+    def __init__(self, number: int, data_dir: Path, script: str):
         node_dir = data_dir / f"node{number}"
         node_dir.mkdir(parents=True, exist_ok=True)
         self.database = str(node_dir / "node.db")
         env = {"NODE_ID": str(number), "DATA_DIR": str(node_dir)}
-        super().__init__("node.py", env, data_dir / f"node{number}.log")
+        super().__init__(script, env, data_dir / f"node{number}.log")
 
     def edit_command(self) -> list[str]:
         return [sys.executable]
@@ -187,8 +187,8 @@ class Cluster:
 class ProcessCluster(Cluster):
     """The router and three nodes, each a process with its own port and data."""
 
-    def __init__(self, data_dir: Path):
-        self.nodes = [NodeServer(number, data_dir) for number in range(NODES)]
+    def __init__(self, data_dir: Path, node_script: str = "node.py"):
+        self.nodes = [NodeServer(number, data_dir, node_script) for number in range(NODES)]
         urls = ",".join(node.url for node in self.nodes)
         for node in self.nodes:
             node.env["NODE_URLS"] = urls

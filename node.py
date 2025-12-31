@@ -78,9 +78,11 @@ def create_app(node_id: int, data_dir: Path, urls: list[str]) -> FastAPI:
     return app
 
 
+def main() -> None:
+    node_id = int(os.environ["NODE_ID"])
+    data_dir = Path(os.environ.get("DATA_DIR", "/data"))
+    serve(create_app(node_id, data_dir, node_urls()))
+
+
 if __name__ == "__main__":
-    serve(
-        create_app(
-            int(os.environ["NODE_ID"]), Path(os.environ.get("DATA_DIR", "/data")), node_urls()
-        )
-    )
+    main()
