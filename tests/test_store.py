@@ -35,6 +35,22 @@ def test_a_late_value_does_not_undo_a_delete(store):
     assert store.get("k").deleted
 
 
+def test_a_page_keeps_the_newer_entry_of_each_key(store):
+    store.apply(entry(5, "five", "a"))
+    store.apply(entry(1, "one", "b"))
+    store.apply_page([entry(4, "four", "a"), entry(2, None, "b"), entry(1, "new", "c")])
+    assert store.get("a") == entry(5, "five", "a")
+    assert store.get("b").deleted
+    assert store.get("c") == entry(1, "new", "c")
+
+
+def test_a_page_that_fails_changes_nothing(store):
+    with pytest.raises(AttributeError):
+        store.apply_page([entry(1), None])
+    assert store.get("k") is None
+    assert store.apply(entry(1))  # The transaction is over.
+
+
 def test_entries_survive_reopening(tmp_path):
     first = Store(tmp_path / "test.db")
     first.apply(entry(3, "kept"))

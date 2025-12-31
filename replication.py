@@ -222,8 +222,8 @@ class Node:
                 # Taking what the primary has is enough. If this copy is ahead,
                 # then the primary is in the middle of a write or needs sync
                 # itself, and its own sync will fetch the entry.
-                async for entry in self.entries_on(primary_of(shard.number), shard):
-                    self.store.apply(entry)
+                async for page in self.pages_on(primary_of(shard.number), shard):
+                    self.store.apply_page(page)
             shard.synced = True
 
     async def sync_with_replica(self, shard: Shard) -> None:
@@ -234,9 +234,9 @@ class Node:
         reply = await replica.post(f"/shard/{shard.number}/epoch")
         shard.epoch = reply.raise_for_status().json()["epoch"]
         replica_versions = {}
-        async for entry in self.entries_on(replica_of(shard.number), shard):
-            self.store.apply(entry)
-            replica_versions[entry.key] = entry.version
+        async for page in self.pages_on(replica_of(shard.number), shard):
+            self.store.apply_page(page)
+            replica_versions |= {entry.key: entry.version for entry in page}
         after = ""
         while page := self.store.page(shard.number, after):
             for entry in page:
@@ -245,8 +245,8 @@ class Node:
             after = page[-1].key
             await asyncio.sleep(0)  # Let waiting requests run between pages.
 
-    async def entries_on(self, node: int, shard: Shard) -> AsyncIterator[Entry]:
-        """Every entry of the shard on another node."""
+    async def pages_on(self, node: int, shard: Shard) -> AsyncIterator[list[Entry]]:
+        """Every entry of the shard on another node, a page at a time."""
         after = ""
         while True:
             reply = await self.peers[node].get(
@@ -255,6 +255,5 @@ class Node:
             page = [Entry(**fields) for fields in reply.raise_for_status().json()]
             if not page:
                 return
-            for entry in page:
-                yield entry
+            yield page
             after = page[-1].key

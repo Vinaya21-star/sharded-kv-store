@@ -67,6 +67,17 @@ class Store:
         )
         return cursor.rowcount > 0
 
+    def apply_page(self, entries: list[Entry]) -> None:
+        """Apply many entries but wait for the disk only once, at the end."""
+        self.db.execute("BEGIN")
+        try:
+            for entry in entries:
+                self.apply(entry)
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+
     def page(self, shard: int, after: str) -> list[Entry]:
         """The next entries of a shard in key order, deleted ones included.
 
