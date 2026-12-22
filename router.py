@@ -1,18 +1,16 @@
-"""The router: sends writes to a key's primary, and reads to either copy."""
+"""The router: sends each client request to the node that holds the key."""
 
-import time
 from contextlib import asynccontextmanager
 
 import httpx
+import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Response
 
-from config import ROUTER_TIMEOUT, node_urls, serve
+from config import listen_address, node_urls
 from keys import key_from_request, key_url
-from sharding import primary_of, replica_of, shard_of
+from sharding import primary_of, shard_of
 
-
-def passed_on(reply: httpx.Response) -> Response:
-    return Response(reply.content, reply.status_code, media_type="application/json")
+NODE_TIMEOUT = 1.0
 
 
 def create_app(urls: list[str]) -> FastAPI:
@@ -22,7 +20,7 @@ def create_app(urls: list[str]) -> FastAPI:
         # the connections the other nodes need.
         # trust_env=False: never send this traffic through an HTTP_PROXY.
         app.state.nodes = [
-            httpx.AsyncClient(base_url=url, timeout=ROUTER_TIMEOUT, trust_env=False) for url in urls
+            httpx.AsyncClient(base_url=url, timeout=NODE_TIMEOUT, trust_env=False) for url in urls
         ]
         yield
         for client in app.state.nodes:
@@ -31,47 +29,27 @@ def create_app(urls: list[str]) -> FastAPI:
     app = FastAPI(lifespan=lifespan)
 
     async def forward(node: int, request: Request, key: str) -> httpx.Response | None:
-        """Pass the request on. None means the node gave no answer at all."""
+        """Pass the request on. None means we got no usable answer."""
         try:
             reply = await app.state.nodes[node].request(
                 request.method,
                 key_url(key),
                 content=await request.body(),
-                headers={
-                    "content-type": "application/json",
-                    # After this we have told the client that the write failed.
-                    "x-deadline": str(time.time() + ROUTER_TIMEOUT),
-                },
+                headers={"content-type": "application/json"},
             )
         except httpx.HTTPError:
             return None
-        return reply
+        # A 5xx says the node couldn't do its job. That is never "not found".
+        return reply if reply.status_code < 500 else None
 
-    @app.get("/kv/{key:path}")
-    async def read(request: Request):
-        key = key_from_request(request)
-        shard = shard_of(key)
-        for node in (primary_of(shard), replica_of(shard)):
-            reply = await forward(node, request, key)
-            # Only a node that has the shard and is ready says 200 or 404.
-            # Anything else means "can't check", so ask the other copy. Every
-            # confirmed write is on both.
-            if reply is not None and reply.status_code in (200, 404):
-                return passed_on(reply)
-        raise HTTPException(503, f"shard {shard}: no copy can be read right now")
-
-    @app.api_route("/kv/{key:path}", methods=["PUT", "DELETE"])
-    async def write(request: Request):
+    @app.api_route("/kv/{key:path}", methods=["GET", "PUT", "DELETE"])
+    async def handle(request: Request):
         key = key_from_request(request)
         shard = shard_of(key)
         reply = await forward(primary_of(shard), request, key)
         if reply is None:
-            raise HTTPException(503, f"shard {shard}: the primary did not answer")
-        # 422 is a bad value and 503 carries the node's reason. Anything else,
-        # such as a 500, is a node that couldn't do its job.
-        if reply.status_code not in (200, 404, 422, 503):
-            raise HTTPException(503, f"shard {shard}: the primary failed ({reply.status_code})")
-        return passed_on(reply)
+            raise HTTPException(503, f"shard {shard} is unavailable")
+        return Response(reply.content, reply.status_code, media_type="application/json")
 
     @app.get("/health")
     async def health():
@@ -81,4 +59,4 @@ def create_app(urls: list[str]) -> FastAPI:
 
 
 if __name__ == "__main__":
-    serve(create_app(node_urls()))
+    uvicorn.run(create_app(node_urls()), **listen_address(), access_log=False)
